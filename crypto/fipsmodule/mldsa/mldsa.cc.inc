@@ -326,34 +326,6 @@ inline uint32_t reduce_from_u32(uint32_t x) {
   return reduce_once((hi << 13) - hi + lo);
 }
 
-// Returns the absolute value in constant time, interpreting the high bit as a
-// sign bit.
-inline uint32_t abs_signed(uint32_t x) {
-  // return is_negative(x) ? -x : x;
-  uint32_t mask = 0u - (x >> 31);
-  return constant_time_select_32(mask, 0u - x, x);
-}
-
-// Returns the absolute value modulo kPrime.
-inline uint32_t abs_mod_prime(uint32_t x) {
-  declassify_assert(x < kPrime);
-  // return x <= kHalfPrime ? x : kPrime - x;
-  uint32_t mask = x - kHalfPrime - 1;
-  mask = 0u - (mask >> 31);
-  return constant_time_select_32(mask, x, kPrime - x);
-}
-
-// Returns the maximum of two values in constant time. Each value must be less
-// than kPrime.
-inline uint32_t maximum_reduced(uint32_t x, uint32_t y) {
-  declassify_assert(x < kPrime);
-  declassify_assert(y < kPrime);
-  // return x < y ? y : x;
-  uint32_t mask = x - y;
-  mask = 0u - (mask >> 31);
-  return constant_time_select_32(mask, y, x);
-}
-
 inline uint32_t mod_sub(uint32_t a, uint32_t b) {
   declassify_assert(a < kPrime);
   declassify_assert(b < kPrime);
@@ -708,9 +680,9 @@ inline void scalar_power2_round(scalar *s1, scalar *s0, const scalar *s) {
   }
 }
 
-inline void scalar_scale_power2_round(scalar *out, const scalar *in) {
+inline void scalar_scale_power2_round(scalar *s) {
   for (int i = 0; i < kDegree; i++) {
-    scale_power2_round(&out->c[i], in->c[i]);
+    scale_power2_round(&s->c[i], s->c[i]);
   }
 }
 
@@ -725,20 +697,6 @@ template <int K>
 inline void scalar_low_bits(scalar *out, const scalar *in) {
   for (int i = 0; i < kDegree; i++) {
     out->c[i] = low_bits<K>(in->c[i]);
-  }
-}
-
-inline void scalar_max(uint32_t *max, const scalar *s) {
-  for (int i = 0; i < kDegree; i++) {
-    uint32_t abs = abs_mod_prime(s->c[i]);
-    *max = maximum_reduced(*max, abs);
-  }
-}
-
-inline void scalar_max_signed(uint32_t *max, const scalar *s) {
-  for (int i = 0; i < kDegree; i++) {
-    uint32_t abs = abs_signed(s->c[i]);
-    *max = maximum_reduced(*max, abs);
   }
 }
 
@@ -767,9 +725,9 @@ inline void vector_power2_round(vector<X> *t1, vector<X> *t0,
 }
 
 template <int X>
-inline void vector_scale_power2_round(vector<X> *out, const vector<X> *in) {
+inline void vector_scale_power2_round(vector<X> *a) {
   for (int i = 0; i < X; i++) {
-    scalar_scale_power2_round(&out->v[i], &in->v[i]);
+    scalar_scale_power2_round(&a->v[i]);
   }
 }
 
@@ -787,22 +745,41 @@ inline void vector_low_bits(vector<K> *out, const vector<K> *in) {
   }
 }
 
+// Returns 0xff..f in constant time if any x in `a` (0 <= x < kPrime) has
+// centered magnitude mod kPrime >= `bound`, i.e. bound <= x <= kPrime - bound,
+// and 0 otherwise.
 template <int X>
-inline uint32_t vector_max(const vector<X> *a) {
-  uint32_t max = 0;
+inline crypto_word_t vector_exceeds_norm(const vector<X> *a, uint32_t bound) {
+  assert(bound >= 1 && bound <= kHalfPrime);
+  const uint32_t lo = bound - 1;
+  const uint32_t hi = kPrime - bound + 1;
+  uint32_t bad = 0;
   for (int i = 0; i < X; i++) {
-    scalar_max(&max, &a->v[i]);
+    for (int j = 0; j < kDegree; j++) {
+      uint32_t x = a->v[i].c[j];
+      declassify_assert(x < kPrime);
+      bad |= (lo - x) & (x - hi);
+    }
   }
-  return max;
+  return crypto_word_t{0} - (bad >> 31);
 }
 
+// Returns 0xff..f in constant time if any signed x in `a` (|x| < kPrime) has
+// |x| >= `bound`, and 0 otherwise.
 template <int X>
-inline uint32_t vector_max_signed(const vector<X> *a) {
-  uint32_t max = 0;
+inline crypto_word_t vector_exceeds_norm_signed(const vector<X> *a,
+                                                uint32_t bound) {
+  assert(bound >= 1 && bound <= kHalfPrime);
+  const uint32_t limit = bound - 1;
+  uint32_t bad = 0;
   for (int i = 0; i < X; i++) {
-    scalar_max_signed(&max, &a->v[i]);
+    for (int j = 0; j < kDegree; j++) {
+      uint32_t x = a->v[i].c[j];
+      declassify_assert(x < kPrime || (0u - x) < kPrime);
+      bad |= (limit - x) | (limit + x);
+    }
   }
-  return max;
+  return crypto_word_t{0} - (bad >> 31);
 }
 
 // The input vector contains only zeroes and ones.
@@ -1148,26 +1125,20 @@ inline int scalar_decode_signed<13, (1u << 12)>(scalar *out,
 template <>
 inline int scalar_decode_signed<18, (1u << 17)>(scalar *out,
                                                 const uint8_t in[576]) {
-  static const uint32_t kMax = 1u << 17;
+  static constexpr uint32_t kMax = 1u << 17;
+  static constexpr uint32_t k18Bits = (1u << 18) - 1;
 
   static_assert(kDegree % 4 == 0, "kDegree must be a multiple of 4");
   for (int i = 0; i < kDegree / 4; i++) {
-    uint32_t a = uint32_t{in[9 * i]} | (uint32_t{in[9 * i + 1]} << 8) |
-                 ((uint32_t{in[9 * i + 2]} & 0x3) << 16);
-    uint32_t b = (uint32_t{in[9 * i + 2]} >> 2) |
-                 (uint32_t{in[9 * i + 3]} << 6) |
-                 ((uint32_t{in[9 * i + 4]} & 0xf) << 14);
-    uint32_t c = (uint32_t{in[9 * i + 4]} >> 4) |
-                 (uint32_t{in[9 * i + 5]} << 4) |
-                 ((uint32_t{in[9 * i + 6]} & 0x3f) << 12);
-    uint32_t d = (uint32_t{in[9 * i + 6]} >> 6) |
-                 (uint32_t{in[9 * i + 7]} << 2) |
-                 (uint32_t{in[9 * i + 8]} << 10);
-
-    out->c[i * 4] = mod_sub(kMax, a);
-    out->c[i * 4 + 1] = mod_sub(kMax, b);
-    out->c[i * 4 + 2] = mod_sub(kMax, c);
-    out->c[i * 4 + 3] = mod_sub(kMax, d);
+    uint64_t lo = CRYPTO_load_u64_le(&in[9 * i]);
+    uint8_t hi = in[9 * i + 8];
+    out->c[i * 4] = mod_sub(kMax, static_cast<uint32_t>(lo) & k18Bits);
+    out->c[i * 4 + 1] =
+        mod_sub(kMax, static_cast<uint32_t>(lo >> 18) & k18Bits);
+    out->c[i * 4 + 2] =
+        mod_sub(kMax, static_cast<uint32_t>(lo >> 36) & k18Bits);
+    out->c[i * 4 + 3] =
+        mod_sub(kMax, static_cast<uint32_t>(lo >> 54) | (uint32_t{hi} << 10));
   }
   return 1;
 }
@@ -1832,7 +1803,8 @@ inline int hint_bit_unpack(vector<K> *h, const uint8_t in[omega<K>() + K]) {
 template <int K>
 struct public_key {
   uint8_t rho[kRhoBytes];
-  vector<K> t1;
+  // Stored as NTT(2^13 * t1).
+  vector<K> t1_ntt;
   // Pre-cached value(s).
   uint8_t public_key_hash[kTrBytes];
 };
@@ -1864,7 +1836,19 @@ inline int mldsa_marshal_public_key(CBB *out, const public_key<K> *pub) {
   if (!CBB_add_space(out, &vectork_output, 320 * K)) {
     return 0;
   }
-  vector_encode<10>(vectork_output, &pub->t1);
+  // Undo NTT one scalar at a time to bound stack usage.
+  for (int i = 0; i < K; i++) {
+    scalar t1 = pub->t1_ntt.v[i];
+    scalar_inverse_ntt_montgomery(&t1);
+    // `scalar_inverse_ntt_montgomery` adds an extra factor of R, which we must
+    // cancel with a Montgomery reduction, then undo the 2^13 scaling.
+    for (int j = 0; j < kDegree; j++) {
+      uint32_t c = reduce_montgomery(t1.c[j]);
+      declassify_assert((c & ((1u << kDroppedBits) - 1)) == 0);
+      t1.c[j] = c >> kDroppedBits;
+    }
+    scalar_encode<10>(vectork_output + i * 320, &t1);
+  }
 
   return 1;
 }
@@ -1882,7 +1866,9 @@ inline int mldsa_parse_public_key(public_key<K> *pub, CBS *in) {
   if (!CBS_get_bytes(in, &t1_bytes, 320 * K) || CBS_len(in) != 0) {
     return 0;
   }
-  vector_decode<10>(&pub->t1, CBS_data(&t1_bytes));
+  vector_decode<10>(&pub->t1_ntt, CBS_data(&t1_bytes));
+  vector_scale_power2_round(&pub->t1_ntt);
+  vector_ntt(&pub->t1_ntt);
 
   // Compute pre-cached values.
   BORINGSSL_keccak(pub->public_key_hash, sizeof(pub->public_key_hash),
@@ -2040,19 +2026,27 @@ inline int mldsa_finish_keygen(
   vector_add(&values->t, &values->t, &priv->s2_ntt);
   vector_ntt(&priv->s2_ntt);
 
-  // Step 6-7. We store t0 in NTT form.
-  vector_power2_round(&priv->pub.t1, &priv->t0_ntt, &values->t);
+  // Step 6-7. We store t0 and 2^13 * t1 in NTT form.
+  vector_power2_round(&priv->pub.t1_ntt, &priv->t0_ntt, &values->t);
   vector_ntt(&priv->t0_ntt);
   // t1 is public.
-  CONSTTIME_DECLASSIFY(&priv->pub.t1, sizeof(priv->pub.t1));
+  CONSTTIME_DECLASSIFY(&priv->pub.t1_ntt, sizeof(priv->pub.t1_ntt));
 
-  // Step 8.
+  // Step 8. Encode the public key before converting `t1_ntt` to NTT form so
+  // keygen can avoid using `mldsa_marshal_public_key` (which must ordinarily
+  // invert the NTT to recover t1).
   CBB cbb;
   CBB_init_fixed(&cbb, out_encoded_public_key, public_key_bytes<K>());
-  if (!mldsa_marshal_public_key(&cbb, &priv->pub)) {
+  uint8_t *vectork_output;
+  if (!CBB_add_bytes(&cbb, priv->pub.rho, sizeof(priv->pub.rho)) ||
+      !CBB_add_space(&cbb, &vectork_output, 320 * K)) {
     return 0;
   }
+  vector_encode<10>(vectork_output, &priv->pub.t1_ntt);
   assert(CBB_len(&cbb) == public_key_bytes<K>());
+
+  vector_scale_power2_round(&priv->pub.t1_ntt);
+  vector_ntt(&priv->pub.t1_ntt);
 
   // Step 9-11.
   BORINGSSL_keccak(priv->pub.public_key_hash, sizeof(priv->pub.public_key_hash),
@@ -2120,6 +2114,8 @@ inline int mldsa_sign_mu_no_self_test(
   // limited amount of stack.
   struct Values {
     enum { kAllowUniquePtr = true };
+    Values() {}
+
     signature<K, L> sign;
     matrix<K, L> a_ntt;
     vector<L> y;
@@ -2179,13 +2175,13 @@ inline int mldsa_sign_mu_no_self_test(
     // https://pq-crystals.org/dilithium/data/dilithium-specification-round3.pdf
     // describes this leak as OK. Note we leak less than what is described by
     // the paper; we do not reveal which coefficient violated the bound, and
-    // we hide which of the `z_max` or `r0_max` bound failed. See also
+    // we hide which of the `z` or `r0` bound failed. See also
     // https://boringssl-review.googlesource.com/c/boringssl/+/67747/comment/2bbab0fa_d241d35a/
-    uint32_t z_max = vector_max(&values->sign.z);
-    uint32_t r0_max = vector_max_signed(r0);
-    if (constant_time_declassify_w(
-            constant_time_ge_w(z_max, gamma1<K>() - beta<K>()) |
-            constant_time_ge_w(r0_max, gamma2<K>() - beta<K>()))) {
+    crypto_word_t z_bad =
+        vector_exceeds_norm(&values->sign.z, gamma1<K>() - beta<K>());
+    crypto_word_t r0_bad =
+        vector_exceeds_norm_signed(r0, gamma2<K>() - beta<K>());
+    if (constant_time_declassify_w(z_bad | r0_bad)) {
 #if defined(BORINGSSL_FIPS_BREAK_TESTS)
       // In order to show that our self-tests trigger both restart cases in
       // this loop, printf-logging is added when built in break-test mode.
@@ -2200,9 +2196,9 @@ inline int mldsa_sign_mu_no_self_test(
     vector_make_hint(&values->sign.h, ct0, &values->cs2, &values->w);
 
     // See above.
-    uint32_t ct0_max = vector_max(ct0);
+    crypto_word_t ct0_bad = vector_exceeds_norm(ct0, gamma2<K>());
     size_t h_ones = vector_count_ones(&values->sign.h);
-    if (constant_time_declassify_w(constant_time_ge_w(ct0_max, gamma2<K>()) |
+    if (constant_time_declassify_w(ct0_bad |
                                    constant_time_lt_w(omega<K>(), h_ones))) {
 #if defined(BORINGSSL_FIPS_BREAK_TESTS)
       // In order to show that our self-tests trigger both restart cases in
@@ -2318,6 +2314,8 @@ inline int mldsa_verify_mu_no_self_test(
   // limited amount of stack.
   struct Values {
     enum { kAllowUniquePtr = true };
+    Values() {}
+
     signature<K, L> sign;
     matrix<K, L> a_ntt;
     vector<L> z_ntt;
@@ -2347,10 +2345,7 @@ inline int mldsa_verify_mu_no_self_test(
 
   matrix_mult_montgomery(&values->az_ntt, &values->a_ntt, &values->z_ntt);
 
-  vector_scale_power2_round(&values->ct1_ntt, &pub->t1);
-  vector_ntt(&values->ct1_ntt);
-
-  vector_mult_scalar_montgomery(&values->ct1_ntt, &values->ct1_ntt, &c_ntt);
+  vector_mult_scalar_montgomery(&values->ct1_ntt, &pub->t1_ntt, &c_ntt);
 
   vector<K> *const w1 = &values->az_ntt;
   vector_sub(w1, &values->az_ntt, &values->ct1_ntt);
@@ -2367,8 +2362,7 @@ inline int mldsa_verify_mu_no_self_test(
   BORINGSSL_keccak_absorb(&keccak_ctx, w1_encoded, w1_bytes<K>());
   BORINGSSL_keccak_squeeze(&keccak_ctx, c_tilde, 2 * lambda_bytes<K>());
 
-  uint32_t z_max = vector_max(&values->sign.z);
-  return z_max < static_cast<uint32_t>(gamma1<K>() - beta<K>()) &&
+  return !vector_exceeds_norm(&values->sign.z, gamma1<K>() - beta<K>()) &&
          OPENSSL_memcmp(c_tilde, values->sign.c_tilde, 2 * lambda_bytes<K>()) ==
              0;
 }
