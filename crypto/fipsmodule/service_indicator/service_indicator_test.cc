@@ -25,6 +25,7 @@
 #include <openssl/digest.h>
 #include <openssl/ec.h>
 #include <openssl/ecdh.h>
+#include <openssl/engine.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hkdf.h>
@@ -707,6 +708,198 @@ TEST_P(AEADServiceIndicatorTest, EVP_AEAD) {
   }
 }
 
+TEST(ServiceIndicatorTest, NonBCMAEADs) {
+  static const struct {
+    const char *name;
+    const EVP_AEAD *(*func)();
+    bool fixed_tag;
+  } kAEADs[] = {
+      {"AES-128-CBC-SHA1-TLS", EVP_aead_aes_128_cbc_sha1_tls, false},
+      {"AES-128-CBC-SHA1-TLS-implicit-IV",
+       EVP_aead_aes_128_cbc_sha1_tls_implicit_iv, false},
+      {"AES-128-CBC-SHA256-TLS", EVP_aead_aes_128_cbc_sha256_tls, false},
+      {"AES-256-CBC-SHA1-TLS", EVP_aead_aes_256_cbc_sha1_tls, false},
+      {"AES-256-CBC-SHA1-TLS-implicit-IV",
+       EVP_aead_aes_256_cbc_sha1_tls_implicit_iv, false},
+      {"DES-EDE3-CBC-SHA1-TLS", EVP_aead_des_ede3_cbc_sha1_tls, false},
+      {"DES-EDE3-CBC-SHA1-TLS-implicit-IV",
+       EVP_aead_des_ede3_cbc_sha1_tls_implicit_iv, false},
+      {"AES-128-EAX", EVP_aead_aes_128_eax, true},
+      {"AES-256-EAX", EVP_aead_aes_256_eax, true},
+      {"AES-128-CTR-HMAC-SHA256", EVP_aead_aes_128_ctr_hmac_sha256, true},
+      {"AES-256-CTR-HMAC-SHA256", EVP_aead_aes_256_ctr_hmac_sha256, true},
+      {"AES-128-GCM-SIV", EVP_aead_aes_128_gcm_siv, true},
+      {"AES-256-GCM-SIV", EVP_aead_aes_256_gcm_siv, true},
+      {"ChaCha20-Poly1305", EVP_aead_chacha20_poly1305, true},
+      {"XChaCha20-Poly1305", EVP_aead_xchacha20_poly1305, true},
+  };
+
+  // TLS CBC AEADs require 11 bytes of additional data.
+  const uint8_t kAD[11] = {0};
+  for (const auto &test : kAEADs) {
+    SCOPED_TRACE(test.name);
+    const EVP_AEAD *const aead = test.func();
+    std::vector<uint8_t> key(EVP_AEAD_key_length(aead), 0x11);
+    std::vector<uint8_t> nonce(EVP_AEAD_nonce_length(aead), 0x22);
+    FIPSStatus approved = FIPSStatus::NOT_APPROVED;
+
+    ScopedEVP_AEAD_CTX seal_ctx;
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved, EVP_AEAD_CTX_init_with_direction(
+                      seal_ctx.get(), aead, key.data(), key.size(),
+                      EVP_AEAD_DEFAULT_TAG_LENGTH, evp_aead_seal)));
+    EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
+
+    std::vector<uint8_t> ciphertext(sizeof(kPlaintext) +
+                                    EVP_AEAD_max_overhead(aead));
+    size_t ciphertext_len;
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved,
+        EVP_AEAD_CTX_seal(seal_ctx.get(), ciphertext.data(), &ciphertext_len,
+                          ciphertext.size(), nonce.data(), nonce.size(),
+                          kPlaintext, sizeof(kPlaintext), kAD, sizeof(kAD))));
+    EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
+    ciphertext.resize(ciphertext_len);
+
+    ScopedEVP_AEAD_CTX open_ctx;
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved, EVP_AEAD_CTX_init_with_direction(
+                      open_ctx.get(), aead, key.data(), key.size(),
+                      EVP_AEAD_DEFAULT_TAG_LENGTH, evp_aead_open)));
+    EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
+
+    std::vector<uint8_t> plaintext = ciphertext;
+    size_t plaintext_len;
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved, EVP_AEAD_CTX_open(
+                      open_ctx.get(), plaintext.data(), &plaintext_len,
+                      plaintext.size(), nonce.data(), nonce.size(),
+                      plaintext.data(), plaintext.size(), kAD, sizeof(kAD))));
+    EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
+    EXPECT_EQ(Bytes(kPlaintext), Bytes(plaintext.data(), plaintext_len));
+
+    if (test.fixed_tag) {
+      const size_t tag_len = ciphertext.size() - sizeof(kPlaintext);
+      std::vector<uint8_t> gathered(sizeof(kPlaintext));
+      ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+          approved, EVP_AEAD_CTX_open_gather(
+                        open_ctx.get(), gathered.data(), nonce.data(),
+                        nonce.size(), ciphertext.data(), sizeof(kPlaintext),
+                        ciphertext.data() + sizeof(kPlaintext), tag_len, kAD,
+                        sizeof(kAD))));
+      EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
+    }
+
+    // Use a fresh context because implicit-IV TLS AEADs advance their IV.
+    ScopedEVP_AEAD_CTX bad_open_ctx;
+    ASSERT_TRUE(EVP_AEAD_CTX_init_with_direction(
+        bad_open_ctx.get(), aead, key.data(), key.size(),
+        EVP_AEAD_DEFAULT_TAG_LENGTH, evp_aead_open));
+    std::vector<uint8_t> bad_ciphertext = ciphertext;
+    bad_ciphertext.back() ^= 1;
+    EXPECT_FALSE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved,
+        EVP_AEAD_CTX_open(bad_open_ctx.get(), bad_ciphertext.data(),
+                          &plaintext_len, bad_ciphertext.size(), nonce.data(),
+                          nonce.size(), bad_ciphertext.data(),
+                          bad_ciphertext.size(), kAD, sizeof(kAD))));
+    EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
+    ERR_clear_error();
+  }
+}
+
+TEST(ServiceIndicatorTest, AESGCMTagAndNonceLengths) {
+  const uint8_t kNonce[16] = {0};
+  uint8_t ciphertext[sizeof(kPlaintext) + EVP_AEAD_MAX_OVERHEAD];
+  uint8_t plaintext[sizeof(kPlaintext) + EVP_AEAD_MAX_OVERHEAD];
+  size_t ciphertext_len, plaintext_len;
+  FIPSStatus approved = FIPSStatus::NOT_APPROVED;
+
+  for (size_t tag_len = 1; tag_len <= 16; tag_len++) {
+    SCOPED_TRACE(tag_len);
+    const FIPSStatus expected = (tag_len == 4 || tag_len == 8 || tag_len >= 12)
+                                    ? FIPSStatus::APPROVED
+                                    : FIPSStatus::NOT_APPROVED;
+
+    ScopedEVP_AEAD_CTX ctx;
+    ASSERT_TRUE(EVP_AEAD_CTX_init(ctx.get(), EVP_aead_aes_128_gcm(), kAESKey,
+                                  sizeof(kAESKey), tag_len, nullptr));
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved, EVP_AEAD_CTX_seal(ctx.get(), ciphertext, &ciphertext_len,
+                                    sizeof(ciphertext), kNonce, 12, kPlaintext,
+                                    sizeof(kPlaintext), nullptr, 0)));
+    EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved, EVP_AEAD_CTX_open(ctx.get(), plaintext, &plaintext_len,
+                                    sizeof(plaintext), kNonce, 12, ciphertext,
+                                    ciphertext_len, nullptr, 0)));
+    EXPECT_EQ(approved, expected);
+
+    ScopedEVP_AEAD_CTX randnonce_ctx;
+    ASSERT_TRUE(EVP_AEAD_CTX_init(randnonce_ctx.get(),
+                                  EVP_aead_aes_128_gcm_randnonce(), kAESKey,
+                                  sizeof(kAESKey), tag_len + 12, nullptr));
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved,
+        EVP_AEAD_CTX_seal(randnonce_ctx.get(), ciphertext, &ciphertext_len,
+                          sizeof(ciphertext), nullptr, 0, kPlaintext,
+                          sizeof(kPlaintext), nullptr, 0)));
+    EXPECT_EQ(approved, expected);
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved,
+        EVP_AEAD_CTX_open(randnonce_ctx.get(), plaintext, &plaintext_len,
+                          sizeof(plaintext), nullptr, 0, ciphertext,
+                          ciphertext_len, nullptr, 0)));
+    EXPECT_EQ(approved, expected);
+
+    for (const EVP_AEAD *tls_aead :
+         {EVP_aead_aes_128_gcm_tls12(), EVP_aead_aes_128_gcm_tls13()}) {
+      ScopedEVP_AEAD_CTX tls_ctx;
+      ASSERT_TRUE(EVP_AEAD_CTX_init(tls_ctx.get(), tls_aead, kAESKey,
+                                    sizeof(kAESKey), tag_len, nullptr));
+      ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+          approved,
+          EVP_AEAD_CTX_seal(tls_ctx.get(), ciphertext, &ciphertext_len,
+                            sizeof(ciphertext), kNonce, 12, kPlaintext,
+                            sizeof(kPlaintext), nullptr, 0)));
+      EXPECT_EQ(approved, expected);
+      ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+          approved, EVP_AEAD_CTX_open(tls_ctx.get(), plaintext, &plaintext_len,
+                                      sizeof(plaintext), kNonce, 12, ciphertext,
+                                      ciphertext_len, nullptr, 0)));
+      EXPECT_EQ(approved, expected);
+    }
+  }
+
+  for (const size_t nonce_len : {1, 8, 12, 16}) {
+    SCOPED_TRACE(nonce_len);
+    const FIPSStatus expected =
+        nonce_len == 12 ? FIPSStatus::APPROVED : FIPSStatus::NOT_APPROVED;
+
+    ScopedEVP_AEAD_CTX seal_ctx;
+    ASSERT_TRUE(EVP_AEAD_CTX_init(seal_ctx.get(), EVP_aead_aes_128_gcm(),
+                                  kAESKey, sizeof(kAESKey),
+                                  EVP_AEAD_DEFAULT_TAG_LENGTH, nullptr));
+    ASSERT_TRUE(EVP_AEAD_CTX_seal(seal_ctx.get(), ciphertext, &ciphertext_len,
+                                  sizeof(ciphertext), kNonce, nonce_len,
+                                  kPlaintext, sizeof(kPlaintext), nullptr, 0));
+
+    for (const EVP_AEAD *aead :
+         {EVP_aead_aes_128_gcm(), EVP_aead_aes_128_gcm_tls12(),
+          EVP_aead_aes_128_gcm_tls13()}) {
+      ScopedEVP_AEAD_CTX open_ctx;
+      ASSERT_TRUE(EVP_AEAD_CTX_init(open_ctx.get(), aead, kAESKey,
+                                    sizeof(kAESKey),
+                                    EVP_AEAD_DEFAULT_TAG_LENGTH, nullptr));
+      ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+          approved, EVP_AEAD_CTX_open(open_ctx.get(), plaintext, &plaintext_len,
+                                      sizeof(plaintext), kNonce, nonce_len,
+                                      ciphertext, ciphertext_len, nullptr, 0)));
+      EXPECT_EQ(approved, expected);
+    }
+  }
+}
+
 static const struct CipherTestVector {
   const EVP_CIPHER *cipher;
   const uint8_t *key;
@@ -1010,6 +1203,36 @@ TEST_P(EVPMDServiceIndicatorTest, EVP_Digests) {
       test.one_shot_func(kPlaintext, sizeof(kPlaintext), digest.data()));
   EXPECT_EQ(approved, test.expect_approved);
   EXPECT_EQ(Bytes(test.expected_digest, test.length), Bytes(digest));
+}
+
+TEST(ServiceIndicatorTest, MD5SHA1) {
+  FIPSStatus approved = FIPSStatus::NOT_APPROVED;
+  uint8_t digest[MD5_DIGEST_LENGTH + SHA_DIGEST_LENGTH];
+  unsigned digest_len;
+
+  ScopedEVP_MD_CTX ctx;
+  ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+      approved, EVP_DigestInit_ex(ctx.get(), EVP_md5_sha1(), nullptr)));
+  EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
+  ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+      approved, EVP_DigestUpdate(ctx.get(), kPlaintext, sizeof(kPlaintext))));
+  EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
+  ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+      approved, EVP_DigestFinal_ex(ctx.get(), digest, &digest_len)));
+  EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
+  ASSERT_EQ(digest_len, sizeof(digest));
+  EXPECT_EQ(Bytes(kOutput_md5), Bytes(digest, MD5_DIGEST_LENGTH));
+  EXPECT_EQ(Bytes(kOutput_sha1),
+            Bytes(digest + MD5_DIGEST_LENGTH, SHA_DIGEST_LENGTH));
+
+  ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+      approved, EVP_Digest(kPlaintext, sizeof(kPlaintext), digest, &digest_len,
+                           EVP_md5_sha1(), nullptr)));
+  EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
+  ASSERT_EQ(digest_len, sizeof(digest));
+  EXPECT_EQ(Bytes(kOutput_md5), Bytes(digest, MD5_DIGEST_LENGTH));
+  EXPECT_EQ(Bytes(kOutput_sha1),
+            Bytes(digest + MD5_DIGEST_LENGTH, SHA_DIGEST_LENGTH));
 }
 
 static const struct HMACTestVector {
@@ -1503,6 +1726,163 @@ TEST_P(RSAServiceIndicatorTest, RSASigVer) {
   EXPECT_EQ(approved, test.sig_ver_expect_approved);
 }
 
+TEST(ServiceIndicatorTest, RSAPublicExponent) {
+  auto check_key = [](RSA *rsa, bool can_verify, FIPSStatus expected) {
+    UniquePtr<EVP_PKEY> pkey(EVP_PKEY_new());
+    ASSERT_TRUE(pkey);
+    ASSERT_TRUE(EVP_PKEY_set1_RSA(pkey.get(), rsa));
+
+    FIPSStatus approved = FIPSStatus::NOT_APPROVED;
+    ScopedEVP_MD_CTX md_ctx;
+    ASSERT_TRUE(EVP_DigestSignInit(md_ctx.get(), nullptr, EVP_sha256(), nullptr,
+                                   pkey.get()));
+    std::vector<uint8_t> signature(EVP_PKEY_size(pkey.get()));
+    size_t sig_len = signature.size();
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved, EVP_DigestSign(md_ctx.get(), signature.data(), &sig_len,
+                                 kPlaintext, sizeof(kPlaintext))));
+    EXPECT_EQ(approved, expected);
+    signature.resize(sig_len);
+
+    if (can_verify) {
+      md_ctx.Reset();
+      ASSERT_TRUE(EVP_DigestVerifyInit(md_ctx.get(), nullptr, EVP_sha256(),
+                                       nullptr, pkey.get()));
+      ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+          approved,
+          EVP_DigestVerify(md_ctx.get(), signature.data(), signature.size(),
+                           kPlaintext, sizeof(kPlaintext))));
+      EXPECT_EQ(approved, expected);
+    }
+  };
+
+  RSA *const base = GetRSAKey(2048);
+  {
+    SCOPED_TRACE("e = 65537");
+    check_key(base, /*can_verify=*/true, FIPSStatus::APPROVED);
+  }
+
+  for (const BN_ULONG exp : {BN_ULONG{3}, BN_ULONG{65539}}) {
+    SCOPED_TRACE(exp);
+    UniquePtr<BIGNUM> e(BN_new());
+    ASSERT_TRUE(e);
+    ASSERT_TRUE(BN_set_word(e.get(), exp));
+    UniquePtr<RSA> rsa = NewRSAKeyFromPrimes(2048, e.get());
+    ASSERT_TRUE(rsa);
+    check_key(rsa.get(), /*can_verify=*/true, FIPSStatus::NOT_APPROVED);
+  }
+
+  // Construct a key with e >= 2^256 by swapping d and e. Since e is small,
+  // e mod (p - 1) and e mod (q - 1) are simply e.
+  const BIGNUM *const n = RSA_get0_n(base);
+  const BIGNUM *const e = RSA_get0_e(base);
+  const BIGNUM *const d = RSA_get0_d(base);
+  ASSERT_GT(BN_num_bits(d), 256u);
+  UniquePtr<RSA> large_e(RSA_new_private_key_large_e(
+      n, /*e=*/d, /*d=*/e, RSA_get0_p(base), RSA_get0_q(base), /*dmp1=*/e,
+      /*dmq1=*/e, RSA_get0_iqmp(base)));
+  ASSERT_TRUE(large_e);
+  {
+    SCOPED_TRACE("large e");
+    check_key(large_e.get(), /*can_verify=*/true, FIPSStatus::NOT_APPROVED);
+  }
+
+  UniquePtr<RSA> no_e(RSA_new_private_key_no_e(n, d));
+  ASSERT_TRUE(no_e);
+  {
+    SCOPED_TRACE("no e");
+    check_key(no_e.get(), /*can_verify=*/false, FIPSStatus::NOT_APPROVED);
+  }
+}
+
+TEST(ServiceIndicatorTest, EngineSigners) {
+  RSA_METHOD rsa_method = {};
+  rsa_method.common.is_static = 1;
+  rsa_method.sign = [](int type, const uint8_t *m, unsigned int m_length,
+                       uint8_t *sigret, unsigned int *siglen,
+                       const RSA *rsa) -> int {
+    const unsigned len = RSA_size(rsa);
+    OPENSSL_memset(sigret, 0x42, len);
+    *siglen = len;
+    return 1;
+  };
+
+  ECDSA_METHOD ecdsa_method = {};
+  ecdsa_method.common.is_static = 1;
+  ecdsa_method.sign = [](const uint8_t *digest, size_t digest_len, uint8_t *sig,
+                         unsigned int *sig_len, EC_KEY *eckey) -> int {
+    sig[0] = 0x30;
+    sig[1] = 0x00;
+    *sig_len = 2;
+    return 1;
+  };
+
+  UniquePtr<ENGINE> engine(ENGINE_new());
+  ASSERT_TRUE(engine);
+  ASSERT_TRUE(
+      ENGINE_set_RSA_method(engine.get(), &rsa_method, sizeof(rsa_method)));
+  ASSERT_TRUE(ENGINE_set_ECDSA_method(engine.get(), &ecdsa_method,
+                                      sizeof(ecdsa_method)));
+
+  // Set e = 65537 on the RSA key so approval fails because of the custom
+  // method rather than the public exponent check.
+  RSA *const base = GetRSAKey(2048);
+  UniquePtr<BIGNUM> n(BN_dup(RSA_get0_n(base)));
+  UniquePtr<BIGNUM> e(BN_dup(RSA_get0_e(base)));
+  ASSERT_TRUE(n && e);
+  UniquePtr<RSA> rsa(RSA_new_method(engine.get()));
+  ASSERT_TRUE(rsa);
+  ASSERT_TRUE(RSA_set0_key(rsa.get(), n.get(), e.get(), nullptr));
+  n.release();
+  e.release();
+
+  UniquePtr<EVP_PKEY> rsa_pkey(EVP_PKEY_new());
+  ASSERT_TRUE(rsa_pkey && EVP_PKEY_set1_RSA(rsa_pkey.get(), rsa.get()));
+
+  FIPSStatus approved = FIPSStatus::NOT_APPROVED;
+  ScopedEVP_MD_CTX md_ctx;
+  ASSERT_TRUE(EVP_DigestSignInit(md_ctx.get(), nullptr, EVP_sha256(), nullptr,
+                                 rsa_pkey.get()));
+  std::vector<uint8_t> signature(EVP_PKEY_size(rsa_pkey.get()));
+  size_t sig_len = signature.size();
+  ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+      approved, EVP_DigestSign(md_ctx.get(), signature.data(), &sig_len,
+                               kPlaintext, sizeof(kPlaintext))));
+  EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
+
+  // RSA_METHOD has no verify hook, so verification remains approved.
+  UniquePtr<EVP_PKEY> base_pkey(EVP_PKEY_new());
+  ASSERT_TRUE(base_pkey && EVP_PKEY_set1_RSA(base_pkey.get(), base));
+  md_ctx.Reset();
+  ASSERT_TRUE(EVP_DigestSignInit(md_ctx.get(), nullptr, EVP_sha256(), nullptr,
+                                 base_pkey.get()));
+  sig_len = signature.size();
+  ASSERT_TRUE(EVP_DigestSign(md_ctx.get(), signature.data(), &sig_len,
+                             kPlaintext, sizeof(kPlaintext)));
+  md_ctx.Reset();
+  ASSERT_TRUE(EVP_DigestVerifyInit(md_ctx.get(), nullptr, EVP_sha256(), nullptr,
+                                   rsa_pkey.get()));
+  ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+      approved, EVP_DigestVerify(md_ctx.get(), signature.data(), sig_len,
+                                 kPlaintext, sizeof(kPlaintext))));
+  EXPECT_EQ(approved, FIPSStatus::APPROVED);
+
+  UniquePtr<EC_KEY> ec_key(EC_KEY_new_method(engine.get()));
+  ASSERT_TRUE(ec_key && EC_KEY_set_group(ec_key.get(), EC_group_p256()));
+  UniquePtr<EVP_PKEY> ec_pkey(EVP_PKEY_new());
+  ASSERT_TRUE(ec_pkey && EVP_PKEY_set1_EC_KEY(ec_pkey.get(), ec_key.get()));
+
+  md_ctx.Reset();
+  ASSERT_TRUE(EVP_DigestSignInit(md_ctx.get(), nullptr, EVP_sha256(), nullptr,
+                                 ec_pkey.get()));
+  signature.resize(EVP_PKEY_size(ec_pkey.get()));
+  sig_len = signature.size();
+  ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+      approved, EVP_DigestSign(md_ctx.get(), signature.data(), &sig_len,
+                               kPlaintext, sizeof(kPlaintext))));
+  EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
+}
+
 struct ECDSATestVector {
   // nid is the input curve nid.
   int nid;
@@ -1924,7 +2304,9 @@ static const struct KDFTestVector {
     {EVP_sha224, kTLSOutput_sha224, FIPSStatus::NOT_APPROVED},
     {EVP_sha256, kTLSOutput_sha256, FIPSStatus::APPROVED},
     {EVP_sha384, kTLSOutput_sha384, FIPSStatus::APPROVED},
-    {EVP_sha512, kTLSOutput_sha512, FIPSStatus::APPROVED},
+    // SHA-512 was ACVP tested at one point, but it's never
+    // used in TLS in practice so we dropped it.
+    {EVP_sha512, kTLSOutput_sha512, FIPSStatus::NOT_APPROVED},
 };
 
 class KDF_ServiceIndicatorTest : public TestWithNoErrors<KDFTestVector> {};
@@ -2664,6 +3046,67 @@ TEST(ServiceIndicatorTest, BasicTest) {
 }
 
 #endif  // BORINGSSL_FIPS
+
+#if !defined(BORINGSSL_SHARED_LIBRARY)
+TEST(ServiceIndicatorTest, BCMSHAAndRandStatus) {
+  const uint8_t kBlock[SHA512_CBLOCK] = {0};
+  uint8_t out[SHA512_DIGEST_LENGTH];
+
+  SHA_CTX sha1;
+  EXPECT_EQ(BCM_sha1_init(&sha1), bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_sha1_update(&sha1, kBlock, 1), bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_sha1_transform(&sha1, kBlock), bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_sha1_final(out, &sha1), bcm_infallible::approved);
+
+  SHA256_CTX sha256;
+  EXPECT_EQ(BCM_sha224_init(&sha256), bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_sha224_update(&sha256, kBlock, 1),
+            bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_sha224_final(out, &sha256), bcm_infallible::approved);
+
+  EXPECT_EQ(BCM_sha256_init(&sha256), bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_sha256_update(&sha256, kBlock, 1),
+            bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_sha256_transform(&sha256, kBlock),
+            bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_sha256_transform_blocks(sha256.h, kBlock, 0),
+            bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_sha256_transform_blocks(sha256.h, kBlock, 1),
+            bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_sha256_final(out, &sha256), bcm_infallible::approved);
+
+  SHA512_CTX sha512;
+  EXPECT_EQ(BCM_sha384_init(&sha512), bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_sha384_update(&sha512, kBlock, 1),
+            bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_sha384_final(out, &sha512), bcm_infallible::approved);
+
+  EXPECT_EQ(BCM_sha512_256_init(&sha512), bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_sha512_256_update(&sha512, kBlock, 1),
+            bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_sha512_256_final(out, &sha512), bcm_infallible::approved);
+
+  EXPECT_EQ(BCM_sha512_init(&sha512), bcm_infallible::not_approved);
+  // Exercise the empty, initial-buffer, and partial-buffer update paths.
+  EXPECT_EQ(BCM_sha512_update(&sha512, kBlock, 0),
+            bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_sha512_update(&sha512, kBlock, 1),
+            bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_sha512_update(&sha512, kBlock, 1),
+            bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_sha512_transform(&sha512, kBlock),
+            bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_sha512_final(out, &sha512), bcm_infallible::approved);
+
+  const uint8_t kAdditionalData[32] = {0};
+  EXPECT_EQ(BCM_rand_bytes(out, 0), bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_rand_bytes_with_additional_data(out, 0, kAdditionalData),
+            bcm_infallible::not_approved);
+  EXPECT_EQ(BCM_rand_bytes(out, 1), bcm_infallible::approved);
+  EXPECT_EQ(BCM_rand_bytes_with_additional_data(out, 1, kAdditionalData),
+            bcm_infallible::approved);
+}
+#endif  // !BORINGSSL_SHARED_LIBRARY
 
 }  // namespace
 BSSL_NAMESPACE_END

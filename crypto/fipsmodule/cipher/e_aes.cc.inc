@@ -881,7 +881,7 @@ static int aead_aes_gcm_openv_detached(const EVP_AEAD_CTX *ctx,
     return 0;
   }
 
-  AEAD_GCM_verify_service_indicator(ctx);
+  AEAD_GCM_verify_service_indicator(ctx, ctx->tag_len, nonce.size());
   return 1;
 }
 
@@ -892,6 +892,7 @@ DEFINE_METHOD_FUNCTION(EVP_AEAD, EVP_aead_aes_128_gcm) {
   out->nonce_len = AES_GCM_NONCE_LENGTH;
   out->overhead = EVP_AEAD_AES_GCM_TAG_LEN;
   out->max_tag_len = EVP_AEAD_AES_GCM_TAG_LEN;
+  out->in_bcm = true;
 
   out->init = aead_aes_gcm_init;
   out->cleanup = aead_aes_gcm_cleanup;
@@ -906,6 +907,7 @@ DEFINE_METHOD_FUNCTION(EVP_AEAD, EVP_aead_aes_192_gcm) {
   out->nonce_len = AES_GCM_NONCE_LENGTH;
   out->overhead = EVP_AEAD_AES_GCM_TAG_LEN;
   out->max_tag_len = EVP_AEAD_AES_GCM_TAG_LEN;
+  out->in_bcm = true;
 
   out->init = aead_aes_gcm_init;
   out->cleanup = aead_aes_gcm_cleanup;
@@ -920,6 +922,7 @@ DEFINE_METHOD_FUNCTION(EVP_AEAD, EVP_aead_aes_256_gcm) {
   out->nonce_len = AES_GCM_NONCE_LENGTH;
   out->overhead = EVP_AEAD_AES_GCM_TAG_LEN;
   out->max_tag_len = EVP_AEAD_AES_GCM_TAG_LEN;
+  out->in_bcm = true;
 
   out->init = aead_aes_gcm_init;
   out->cleanup = aead_aes_gcm_cleanup;
@@ -982,7 +985,8 @@ static int aead_aes_gcm_sealv_randnonce(const EVP_AEAD_CTX *ctx,
   CopyToPrefix(nonce, out_tag.subspan(*out_tag_len));
   *out_tag_len += sizeof(nonce);
 
-  AEAD_GCM_verify_service_indicator(ctx);
+  AEAD_GCM_verify_service_indicator(ctx, ctx->tag_len - AES_GCM_NONCE_LENGTH,
+                                    AES_GCM_NONCE_LENGTH);
   return 1;
 }
 
@@ -1009,7 +1013,8 @@ static int aead_aes_gcm_openv_detached_randnonce(
     return 0;
   }
 
-  AEAD_GCM_verify_service_indicator(ctx);
+  AEAD_GCM_verify_service_indicator(ctx, ctx->tag_len - AES_GCM_NONCE_LENGTH,
+                                    AES_GCM_NONCE_LENGTH);
   return 1;
 }
 
@@ -1020,6 +1025,7 @@ DEFINE_METHOD_FUNCTION(EVP_AEAD, EVP_aead_aes_128_gcm_randnonce) {
   out->nonce_len = 0;
   out->overhead = EVP_AEAD_AES_GCM_TAG_LEN + AES_GCM_NONCE_LENGTH;
   out->max_tag_len = EVP_AEAD_AES_GCM_TAG_LEN + AES_GCM_NONCE_LENGTH;
+  out->in_bcm = true;
 
   out->init = aead_aes_gcm_init_randnonce;
   out->cleanup = aead_aes_gcm_cleanup;
@@ -1034,6 +1040,7 @@ DEFINE_METHOD_FUNCTION(EVP_AEAD, EVP_aead_aes_256_gcm_randnonce) {
   out->nonce_len = 0;
   out->overhead = EVP_AEAD_AES_GCM_TAG_LEN + AES_GCM_NONCE_LENGTH;
   out->max_tag_len = EVP_AEAD_AES_GCM_TAG_LEN + AES_GCM_NONCE_LENGTH;
+  out->in_bcm = true;
 
   out->init = aead_aes_gcm_init_randnonce;
   out->cleanup = aead_aes_gcm_cleanup;
@@ -1099,7 +1106,7 @@ static int aead_aes_gcm_tls12_sealv(const EVP_AEAD_CTX *ctx,
     return 0;
   }
 
-  AEAD_GCM_verify_service_indicator(ctx);
+  AEAD_GCM_verify_service_indicator(ctx, ctx->tag_len, nonce.size());
   return 1;
 }
 
@@ -1110,6 +1117,7 @@ DEFINE_METHOD_FUNCTION(EVP_AEAD, EVP_aead_aes_128_gcm_tls12) {
   out->nonce_len = AES_GCM_NONCE_LENGTH;
   out->overhead = EVP_AEAD_AES_GCM_TAG_LEN;
   out->max_tag_len = EVP_AEAD_AES_GCM_TAG_LEN;
+  out->in_bcm = true;
 
   out->init = aead_aes_gcm_tls12_init;
   out->cleanup = aead_aes_gcm_cleanup;
@@ -1124,6 +1132,7 @@ DEFINE_METHOD_FUNCTION(EVP_AEAD, EVP_aead_aes_256_gcm_tls12) {
   out->nonce_len = AES_GCM_NONCE_LENGTH;
   out->overhead = EVP_AEAD_AES_GCM_TAG_LEN;
   out->max_tag_len = EVP_AEAD_AES_GCM_TAG_LEN;
+  out->in_bcm = true;
 
   out->init = aead_aes_gcm_tls12_init;
   out->cleanup = aead_aes_gcm_cleanup;
@@ -1201,7 +1210,7 @@ static int aead_aes_gcm_tls13_sealv(const EVP_AEAD_CTX *ctx,
     return 0;
   }
 
-  AEAD_GCM_verify_service_indicator(ctx);
+  AEAD_GCM_verify_service_indicator(ctx, ctx->tag_len, nonce.size());
   return 1;
 }
 
@@ -1212,6 +1221,7 @@ DEFINE_METHOD_FUNCTION(EVP_AEAD, EVP_aead_aes_128_gcm_tls13) {
   out->nonce_len = AES_GCM_NONCE_LENGTH;
   out->overhead = EVP_AEAD_AES_GCM_TAG_LEN;
   out->max_tag_len = EVP_AEAD_AES_GCM_TAG_LEN;
+  out->in_bcm = true;
 
   out->init = aead_aes_gcm_tls13_init;
   out->cleanup = aead_aes_gcm_cleanup;
@@ -1226,6 +1236,7 @@ DEFINE_METHOD_FUNCTION(EVP_AEAD, EVP_aead_aes_256_gcm_tls13) {
   out->nonce_len = AES_GCM_NONCE_LENGTH;
   out->overhead = EVP_AEAD_AES_GCM_TAG_LEN;
   out->max_tag_len = EVP_AEAD_AES_GCM_TAG_LEN;
+  out->in_bcm = true;
 
   out->init = aead_aes_gcm_tls13_init;
   out->cleanup = aead_aes_gcm_cleanup;

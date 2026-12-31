@@ -12,15 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <openssl/bn.h>
 #include <openssl/crypto.h>
 #include <openssl/ec.h>
 #include <openssl/ec_key.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/rsa.h>
 
 #include "../../evp/internal.h"
 #include "../../internal.h"
 #include "../../mem_internal.h"
+#include "../ec/internal.h"
+#include "../rsa/internal.h"
 #include "internal.h"
 
 
@@ -129,11 +133,25 @@ void bssl::FIPS_service_indicator_unlock_state() {
   indicator->lock_state--;
 }
 
-void bssl::AEAD_GCM_verify_service_indicator(const EVP_AEAD_CTX *ctx) {
+void bssl::AEAD_GCM_verify_service_indicator(const EVP_AEAD_CTX *ctx,
+                                             size_t tag_len, size_t nonce_len) {
   const size_t key_len = EVP_AEAD_key_length(ctx->aead);
-  if (key_len == 16 || key_len == 32) {
-    FIPS_service_indicator_update_state();
+  if (key_len != 16 && key_len != 32) {
+    return;
   }
+
+  // Only 96-bit nonces are tested with ACVP.
+  if (nonce_len != 12) {
+    return;
+  }
+
+  // SP 800-38D section 5.2.1.2 permits only 32-, 64-, 96-, 104-, 112-, 120-,
+  // and 128-bit tags.
+  if (tag_len != 4 && tag_len != 8 && (tag_len < 12 || tag_len > 16)) {
+    return;
+  }
+
+  FIPS_service_indicator_update_state();
 }
 
 void bssl::AEAD_CCM_verify_service_indicator(const EVP_AEAD_CTX *ctx) {
@@ -187,7 +205,8 @@ static int is_md_fips_approved_for_verifying(int md_type) {
 }
 
 static void evp_md_ctx_verify_service_indicator(const EVP_MD_CTX *ctx,
-                                                int (*md_ok)(int md_type)) {
+                                                int (*md_ok)(int md_type),
+                                                bool is_signing) {
   if (EVP_MD_CTX_get0_md(ctx) == nullptr) {
     // Signature schemes without a prehash are currently never FIPS approved.
     return;
@@ -200,6 +219,18 @@ static void evp_md_ctx_verify_service_indicator(const EVP_MD_CTX *ctx,
 
   // EVP_PKEY_RSA_PSS SPKIs aren't supported.
   if (pkey_type == EVP_PKEY_RSA) {
+    // Only e = 65537 is registered with ACVP.
+    const RSA *const rsa = EVP_PKEY_get0_RSA(pkey);
+    const BIGNUM *const e = rsa != nullptr ? RSA_get0_e(rsa) : nullptr;
+    if (e == nullptr || !BN_is_word(e, RSA_F4)) {
+      goto err;
+    }
+
+    // Custom RSA_METHODs can delegate signing outside the FIPS module.
+    if (is_signing && FromOpaque(rsa)->meth != RSA_default_method()) {
+      goto err;
+    }
+
     // Message digest used in the private key should be of the same type
     // as the given one, so we extract the MD type from the `EVP_PKEY`
     // and compare it with the type in `ctx`.
@@ -238,10 +269,16 @@ static void evp_md_ctx_verify_service_indicator(const EVP_MD_CTX *ctx,
       FIPS_service_indicator_update_state();
     }
   } else if (pkey_type == EVP_PKEY_EC) {
+    const EC_KEY *const ec_key =
+        EVP_PKEY_get0_EC_KEY(FromOpaque(ctx->pctx)->pkey.get());
+    // Custom ECDSA_METHODs can delegate signing outside the FIPS module.
+    if (is_signing && FromOpaque(ec_key)->ecdsa_meth != nullptr) {
+      goto err;
+    }
+
     // Check if the MD type and the elliptic curve are approved.
-    if (md_ok(md_type) &&
-        is_ec_fips_approved(EC_GROUP_get_curve_name(EC_KEY_get0_group(
-            EVP_PKEY_get0_EC_KEY(FromOpaque(ctx->pctx)->pkey.get()))))) {
+    if (md_ok(md_type) && is_ec_fips_approved(EC_GROUP_get_curve_name(
+                              EC_KEY_get0_group(ec_key)))) {
       FIPS_service_indicator_update_state();
     }
   }
@@ -281,13 +318,13 @@ void bssl::EVP_Cipher_verify_service_indicator(const EVP_CIPHER_CTX *ctx) {
 }
 
 void bssl::EVP_DigestVerify_verify_service_indicator(const EVP_MD_CTX *ctx) {
-  return evp_md_ctx_verify_service_indicator(ctx,
-                                             is_md_fips_approved_for_verifying);
+  return evp_md_ctx_verify_service_indicator(
+      ctx, is_md_fips_approved_for_verifying, /*is_signing=*/false);
 }
 
 void bssl::EVP_DigestSign_verify_service_indicator(const EVP_MD_CTX *ctx) {
-  return evp_md_ctx_verify_service_indicator(ctx,
-                                             is_md_fips_approved_for_signing);
+  return evp_md_ctx_verify_service_indicator(
+      ctx, is_md_fips_approved_for_signing, /*is_signing=*/true);
 }
 
 void bssl::HMAC_verify_service_indicator(const EVP_MD *evp_md, size_t key_len) {
@@ -315,12 +352,11 @@ void bssl::TLSKDF_verify_service_indicator(const EVP_MD *md,
     return;
   }
 
-  // HMAC-SHA{256, 384, 512} are approved for use in the KDF in TLS 1.2. These
-  // Key Derivation functions are to be used in the context of the TLS protocol.
+  // HMAC-SHA{256, 384} are approved for use in the KDF in TLS 1.2. These Key
+  // Derivation functions are to be used in the context of the TLS protocol.
   switch (EVP_MD_type(md)) {
     case NID_sha256:
     case NID_sha384:
-    case NID_sha512:
       FIPS_service_indicator_update_state();
       break;
   }

@@ -742,8 +742,7 @@ static bool GetConfig(const Span<const uint8_t> args[],
         "revision": "RFC7627",
         "hashAlg": [
           "SHA2-256",
-          "SHA2-384",
-          "SHA2-512"
+          "SHA2-384"
         ]
       },
       {
@@ -2223,16 +2222,16 @@ static bool MLDSASigGenSeed(const Span<const uint8_t> args[],
 
   uint8_t signature[SignatureBytes];
   if (mu.size() != 0) {
-    if (SignMuInternal(signature, priv.get(), mu.data(), randomizer.data()) !=
-        bcm_status::approved) {
+    if (!bcm_success(SignMuInternal(signature, priv.get(), mu.data(),
+                                    randomizer.data()))) {
       LOG_ERROR("ML-DSA mu-signing failed.\n");
       return false;
     }
-  } else if (SignInternal(signature, priv.get(), msg.data(), msg.size(),
-                          // It's not just an empty context, the context
-                          // prefix is omitted too.
-                          nullptr, 0, nullptr, 0,
-                          randomizer.data()) != bcm_status::approved) {
+  } else if (!bcm_success(
+                 SignInternal(signature, priv.get(), msg.data(), msg.size(),
+                              // It's not just an empty context, the
+                              // context prefix is omitted too.
+                              nullptr, 0, nullptr, 0, randomizer.data()))) {
     LOG_ERROR("ML-DSA signing failed.\n");
     return false;
   }
@@ -2561,7 +2560,6 @@ static constexpr struct {
     {"RSA/sigVer/SHA-1/pss", 4, RSASigVer<EVP_sha1, true>},
     {"TLSKDF/1.2/SHA2-256", 5, TLSKDF<EVP_sha256>},
     {"TLSKDF/1.2/SHA2-384", 5, TLSKDF<EVP_sha384>},
-    {"TLSKDF/1.2/SHA2-512", 5, TLSKDF<EVP_sha512>},
     {"ECDH/P-224", 3, ECDH<NID_secp224r1>},
     {"ECDH/P-256", 3, ECDH<NID_X9_62_prime256v1>},
     {"ECDH/P-384", 3, ECDH<NID_secp384r1>},
